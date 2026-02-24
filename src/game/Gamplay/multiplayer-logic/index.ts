@@ -117,31 +117,14 @@ export interface IMultiplayerContext {
 
 export type GetMultiplayerContext = () => IMultiplayerContext;
 
-export interface ConnectToRoomOptions {
-  preferHost?: boolean;
-}
-
 export function connectToRoom(
   getCtx: GetMultiplayerContext,
   roomId: string,
-  hostId: string,
-  options?: ConnectToRoomOptions
 ): void {
   const ctx = getCtx();
   const normalizedRoomId = (roomId || '').trim().toUpperCase() || createRoomCode();
-  const normalizedHostId = (hostId || '').trim();
-  const shouldActAsHost =
-    options?.preferHost === true
-      ? true
-      : options?.preferHost === false
-        ? false
-        : !normalizedHostId || normalizedHostId === ctx.localPlayerId;
 
-  if (
-    ctx.roomSync
-    && ctx.roomId === normalizedRoomId
-    && ((shouldActAsHost && ctx.isRoomHost()) || (!shouldActAsHost && !ctx.isRoomHost()))
-  ) {
+  if (ctx.roomSync && ctx.roomId === normalizedRoomId) {
     return;
   }
 
@@ -150,17 +133,9 @@ export function connectToRoom(
   }
 
   ctx.setRoomId(normalizedRoomId);
-
-  if (shouldActAsHost) {
-    ctx.setLocalPlayerId('HOST');
-  } else if (ctx.localPlayerId === 'HOST') {
-    ctx.setLocalPlayerId(createSessionId('player'));
-  }
-  ctx.setRoomHostId('HOST');
-  // 重要：ctx 是一个属性快照，setLocalPlayerId 更新的是 PlayGame 实例上的值，
-  // 而 ctx.localPlayerId 仍然是旧值。必须重新获取最新的 localPlayerId。
-  const freshCtx = getCtx();
-  const syncLocalId = freshCtx.localPlayerId;
+  // 先置空 roomHostId，使 isRoomHost() 对所有人返回 false，
+  // 等服务器 room-info 回来后通过 onHostChanged 设置真正的房主。
+  ctx.setRoomHostId('');
 
   ctx.clearRemotePlayers();
   ctx.roomRoster.clear();
@@ -170,31 +145,30 @@ export function connectToRoom(
   ctx.setPendingLevelWorldSeed(null);
   ctx.resetLevelWorldSeed(1);
 
-  const roomSync = new RoomSyncClient(normalizedRoomId, syncLocalId, {
+  const roomSync = new RoomSyncClient(normalizedRoomId, ctx.localPlayerId, {
     onState: (snapshot) => handleRemotePlayerSnapshot(getCtx(), snapshot),
     onDamage: (event) => handleIncomingPlayerDamage(getCtx(), event),
     onLevelSync: (event) => handleRoomLevelSync(getCtx(), event),
     onElimination: (event) => handleIncomingEliminationEvent(getCtx(), event),
     onLeave: (playerId) => removeRemotePlayer(getCtx(), playerId),
-    onReset: (fromPlayerId) => handleRoomReset(getCtx(), fromPlayerId)
+    onReset: (fromPlayerId) => handleRoomReset(getCtx(), fromPlayerId),
+    onHostChanged: (newHostId) => {
+      const latest = getCtx();
+      latest.setRoomHostId(newHostId);
+      latest.emitMatchConfigChange();
+      latest.refreshIntroOverlayIfVisible();
+    },
   });
 
   ctx.setRoomSync(roomSync);
   ctx.emitMatchConfigChange();
 
-  if (!roomSync.isEnabled()) {
-    ctx.showBanner('当前浏览器不支持多人同步通道。', 1800);
-    return;
-  }
-
-  // 使用 getCtx() 获取最新的上下文（包含刚设置的 roomSync），以确保初始广播能正常工作
   broadcastLocalRoomState(getCtx(), true);
 
   if (ctx.roomSyncInterval) {
     window.clearInterval(ctx.roomSyncInterval);
   }
   const intervalId = window.setInterval(() => {
-    // 每次回调都获取最新上下文，避免使用过时的快照
     const latestCtx = getCtx();
     if (latestCtx.roomSync && latestCtx.state === 'menu') {
       broadcastLocalRoomState(latestCtx, true);

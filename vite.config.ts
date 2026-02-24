@@ -49,6 +49,14 @@ function localIpPlugin(): Plugin {
 
 export default defineConfig({
   plugins: [localIpPlugin()],
+  server: {
+    proxy: {
+      '/ws': {
+        target: 'ws://localhost:3001',
+        ws: true,
+      },
+    },
+  },
   build: {
     rollupOptions: {
       input: {

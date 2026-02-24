@@ -13,13 +13,14 @@
 
 ---
 
-## 2. 最新多人模式说明（1~4 人）
+## 2. 跨设备多人模式说明（1~4 人）
 
 ### 2.1 使用方式
 
-1. 房主点击「创建房间并复制链接」
-2. 将链接发给其他玩家
-3. 玩家打开链接后自动进入同一房间
+1. 启动服务端：`npm run dev:all`（同时启动 Vite 开发服务器 + WebSocket 中继服务器）
+2. 房主点击「创建房间并复制链接」
+3. 将链接发给其他玩家（同一局域网或公网均可）
+4. 玩家打开链接后自动进入同一房间
 
 ### 2.2 规则
 
@@ -33,9 +34,20 @@
 
 ### 2.3 技术实现说明
 
-当前多人同步通过 `BroadcastChannel` 实现，主要用于同一浏览器环境（同源多标签/多窗口）的实时同步。
+多人同步通过 **WebSocket 中继服务器** 实现，支持跨设备、跨网络的实时联机。
 
-如果你希望跨设备/跨网络稳定联机，后续建议接入独立实时服务（如 WebSocket 房间服务）。
+- 服务端位于 `server/` 目录，基于 Node.js + `ws` 库
+- 客户端通过浏览器原生 WebSocket 连接到服务端
+- 服务端负责房间管理和消息转发，不解析游戏逻辑
+- 第一个加入房间的玩家自动成为房主
+- 支持断线自动重连（指数退避）
+- 支持房主断线后自动迁移房主
+
+### 2.4 部署说明
+
+- **开发环境**：`npm run dev:all` 同时启动 Vite (5173) + WS Server (3001)，Vite 自动代理 `/ws` 到 WS 服务器
+- **生产环境**：`npm run build` 构建前端，`npm run start:server` 启动 WS 服务器；可配合 nginx 反向代理
+- **环境变量**：`VITE_WS_URL` 可指定 WebSocket 服务器地址（留空则使用同源 `/ws` 路径）
 
 ---
 
@@ -89,10 +101,11 @@ src/
 ## 5. 运行与构建
 
 ```bash
-npm install
-npm run dev
-npm run build
-npm run preview
+npm install          # 安装前端 + 服务端依赖
+npm run dev:all      # 同时启动开发服务器和 WebSocket 中继服务器
+npm run build        # 构建前端
+npm run start:server # 启动生产 WebSocket 服务器
+npm run preview      # 预览构建产物
 ```
 
 ---
@@ -161,4 +174,4 @@ npm run preview
    - 生成与地图模块
    - UI/HUD 模块
    - 存档与流程模块
-2. 将多人同步升级为服务端房间（WebSocket），实现跨设备稳定联机。
+2. 将 WebSocket 中继服务器部署到云端（如 Railway、Fly.io），实现公网联机。

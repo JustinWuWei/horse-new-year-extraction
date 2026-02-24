@@ -1,4 +1,3 @@
-declare const Peer: any;
 import type { RoomRosterMember } from './types';
 
 export interface MultiplayerStateSnapshot {
@@ -94,6 +93,7 @@ export interface RoomSyncHandlers {
   onElimination: (event: MultiplayerEliminationEvent) => void;
   onLeave: (playerId: string) => void;
   onReset: (fromPlayerId: string) => void;
+  onHostChanged?: (newHostId: string) => void;
 }
 
 interface MessageBase {
@@ -113,323 +113,318 @@ type RoomMessageData =
 
 type RoomMessage = MessageBase & RoomMessageData;
 
+/**
+ * Resolve the WebSocket server URL.
+ * Priority: explicit argument > import.meta.env.VITE_WS_URL > same-origin fallback.
+ */
+export function resolveWsUrl(explicit?: string): string {
+  if (explicit) return explicit;
+
+  const envUrl = (import.meta as any).env?.VITE_WS_URL as string | undefined;
+  if (envUrl) return envUrl;
+
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${location.host}/ws`;
+}
+
 export class RoomSyncClient {
   private readonly roomId: string;
   private readonly localPlayerId: string;
   private readonly handlers: RoomSyncHandlers;
-  private peer: any = null;
-  private connections: Map<string, any> = new Map();
+  private readonly serverUrl: string;
+  private ws: WebSocket | null = null;
   public isHost: boolean = false;
   private lastLocalSnapshot: MultiplayerStateSnapshot | null = null;
   private disposed: boolean = false;
-  private discoverRetryCount: number = 0;
-  private readonly maxDiscoverRetries: number = 8;
-  private discoverRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempt: number = 0;
+  private readonly maxReconnects: number = 12;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private connected: boolean = false;
 
-  public constructor(roomId: string, localPlayerId: string, handlers: RoomSyncHandlers) {
+  public constructor(
+    roomId: string,
+    localPlayerId: string,
+    handlers: RoomSyncHandlers,
+    serverUrl?: string,
+  ) {
     this.roomId = roomId;
     this.localPlayerId = localPlayerId;
     this.handlers = handlers;
-    this.initPeer();
+    this.serverUrl = resolveWsUrl(serverUrl);
+    this.connect();
   }
 
-  private initPeer(): void {
+  /* ------------------------------------------------------------------ */
+  /*  Connection lifecycle                                               */
+  /* ------------------------------------------------------------------ */
+
+  private connect(): void {
     if (this.disposed) return;
 
-    // 房间 ID 规范化：Peer ID 必须以字母命名开头，不能以下划线或减号开头
-    const peerId = `GH-${this.roomId}-${this.localPlayerId}`;
+    const url = `${this.serverUrl}?room=${encodeURIComponent(this.roomId)}&player=${encodeURIComponent(this.localPlayerId)}`;
+    console.log('[WS] 正在连接:', url);
 
-    this.peer = new Peer(peerId, {
-      debug: 1,
-      config: {
-        'iceServers': [
-          { 'urls': 'stun:stun.l.google.com:19302' },
-          { 'urls': 'stun:stun1.l.google.com:19302' },
-          { 'urls': 'stun:stun2.l.google.com:19302' }
-        ]
-      }
-    });
-
-    this.peer.on('open', (id: string) => {
-      if (this.disposed) return;
-      console.log('PeerJS 开启成功，ID:', id);
-      if (this.localPlayerId === 'HOST') {
-        this.isHost = true;
-      } else {
-        this.discoverRetryCount = 0;
-        this.discoverPeers();
-      }
-    });
-
-    this.peer.on('connection', (conn: any) => {
-      if (this.disposed) return;
-      console.log('收到新的连接请求:', conn.peer);
-      this.setupConnection(conn);
-    });
-
-    this.peer.on('error', (err: any) => {
-      if (this.disposed) return;
-      console.error('PeerJS 错误:', err.type, err);
-      if (err.type === 'unavailable-id' && this.localPlayerId === 'HOST') {
-        console.warn('房主 ID 被占用或尚未释放，5秒后尝试自动重新注册...');
-        setTimeout(() => {
-          if (this.disposed) return;
-          if (this.peer && !this.peer.destroyed) {
-            this.peer.destroy();
-            setTimeout(() => this.initPeer(), 1000);
-          }
-        }, 5000);
-      }
-      // Guest 遇到 peer-unavailable 说明房主还未注册，由 discoverPeers 的重试逻辑处理
-    });
-  }
-
-  private discoverPeers(): void {
-    if (this.disposed || !this.peer || this.peer.destroyed || this.localPlayerId === 'HOST') return;
-
-    const hostPeerId = `GH-${this.roomId}-HOST`;
-    console.log('正在寻找战场（房主）:', hostPeerId, `(尝试 ${this.discoverRetryCount + 1}/${this.maxDiscoverRetries})`);
-
-    // 如果已经连接了房主且连接正常，不再发起新连接
-    const existing = this.connections.get(hostPeerId);
-    if (existing && existing.open) return;
-
-    // 清理之前可能残留的失败连接
-    if (existing && !existing.open) {
-      try { existing.close(); } catch (_) { /* ignore */ }
-      this.connections.delete(hostPeerId);
-    }
-
-    const conn = this.peer.connect(hostPeerId, { reliable: true });
-    this.setupConnection(conn);
-
-    // 针对 Guest 的重试逻辑：如果连接失败，间隔递增后重试（最多重试 maxDiscoverRetries 次）
-    const retryDelay = Math.min(3000 + this.discoverRetryCount * 1500, 8000);
-    this.discoverRetryTimer = setTimeout(() => {
-      if (this.disposed) return;
-      if (!conn.open) {
-        this.discoverRetryCount += 1;
-        if (this.discoverRetryCount < this.maxDiscoverRetries) {
-          console.warn(`连接房主未成功 (${this.discoverRetryCount}/${this.maxDiscoverRetries})，${retryDelay / 1000}s 后重试...`);
-          try { conn.close(); } catch (_) { /* ignore */ }
-          this.discoverPeers();
-        } else {
-          console.error('已达到最大重试次数，无法连接到房主。请确认房主在线后刷新页面。');
-        }
-      }
-    }, retryDelay);
-
-    conn.on('open', () => {
-      if (this.discoverRetryTimer) {
-        clearTimeout(this.discoverRetryTimer);
-        this.discoverRetryTimer = null;
-      }
-      this.discoverRetryCount = 0;
-      console.log('成功捕获房主信号并握手！');
-    });
-  }
-
-  private setupConnection(conn: any): void {
-    conn.on('open', () => {
-      this.connections.set(conn.peer, conn);
-      console.log('已建立通路至:', conn.peer);
-
-      const remotePeerId = conn.peer;
-      const parts = remotePeerId.split('-');
-      const remotePlayerId = parts[parts.length - 1];
-
-      // 连接开启后，立即发送心跳/状态（如果已有）
-      if (this.lastLocalSnapshot) {
-        console.log('数据通道已开启，排队发送初始快照...', conn.peer);
-        // 稍微延迟 50ms 确保对方的数据通道事件处理器已挂载
-        setTimeout(() => {
-          if (conn.open) {
-            conn.send({
-              type: 'hello',
-              roomId: this.roomId,
-              playerId: this.localPlayerId,
-              sentAt: Date.now(),
-              snapshot: this.lastLocalSnapshot!
-            });
-          }
-        }, 80);
-      }
-    });
-
-    conn.on('data', (data: any) => {
-      this.handleMessage(data as RoomMessage);
-    });
-
-    conn.on('close', () => {
-      console.log('连接关闭:', conn.peer);
-      const parts = conn.peer.split('-');
-      const remotePlayerId = parts[parts.length - 1];
-      this.handlers.onLeave(remotePlayerId);
-      this.connections.delete(conn.peer);
-    });
-
-    conn.on('error', (err: any) => {
-      console.error('连接发生异常:', conn.peer, err);
-      if (this.localPlayerId !== 'HOST' && conn.peer.endsWith('-HOST')) {
-        // 连房主出错了，稍后由 discoverPeers 重试
-      }
-    });
-  }
-
-  public isEnabled(): boolean {
-    return !!this.peer;
-  }
-
-  public announce(snapshot: MultiplayerStateSnapshot): void {
-    this.lastLocalSnapshot = snapshot;
-    this.broadcast({
-      type: 'hello',
-      roomId: this.roomId,
-      playerId: this.localPlayerId,
-      sentAt: Date.now(),
-      snapshot
-    });
-  }
-
-  public sendState(snapshot: MultiplayerStateSnapshot): void {
-    this.lastLocalSnapshot = snapshot;
-    this.broadcast({
-      type: 'state',
-      roomId: this.roomId,
-      playerId: this.localPlayerId,
-      sentAt: Date.now(),
-      snapshot
-    });
-  }
-
-  public sendDamage(payload: MultiplayerDamageEvent): void {
-    this.broadcast({
-      type: 'damage',
-      roomId: this.roomId,
-      playerId: this.localPlayerId,
-      sentAt: Date.now(),
-      payload
-    });
-  }
-
-  public sendLevelSync(levelIndex: number, worldSeed?: number, levelStartTime?: number): void {
-    this.broadcast({
-      type: 'level-sync',
-      roomId: this.roomId,
-      playerId: this.localPlayerId,
-      sentAt: Date.now(),
-      levelIndex,
-      worldSeed,
-      levelStartTime
-    });
-  }
-
-  public sendElimination(payload: MultiplayerEliminationEvent): void {
-    this.broadcast({
-      type: 'elimination',
-      roomId: this.roomId,
-      playerId: this.localPlayerId,
-      sentAt: Date.now(),
-      payload
-    });
-  }
-
-  public sendReset(): void {
-    this.broadcast({
-      type: 'reset',
-      roomId: this.roomId,
-      playerId: this.localPlayerId,
-      sentAt: Date.now()
-    });
-  }
-
-  public dispose(sendLeave = true): void {
-    this.disposed = true;
-
-    if (this.discoverRetryTimer) {
-      clearTimeout(this.discoverRetryTimer);
-      this.discoverRetryTimer = null;
-    }
-
-    if (sendLeave) {
-      this.broadcast({
-        type: 'leave',
-        roomId: this.roomId,
-        playerId: this.localPlayerId,
-        sentAt: Date.now()
-      });
-    }
-
-    this.connections.forEach(conn => {
-      try { conn.close(); } catch (_) { /* ignore */ }
-    });
-    this.connections.clear();
-    try { this.peer?.destroy(); } catch (_) { /* ignore */ }
-  }
-
-  private broadcast(message: RoomMessage, excludePeerId?: string): void {
-    this.connections.forEach(conn => {
-      if (conn.open && conn.peer !== excludePeerId) {
-        conn.send(message);
-      }
-    });
-  }
-
-  private handleMessage(message: RoomMessage): void {
-    if (message.roomId !== this.roomId || message.playerId === this.localPlayerId) {
+    try {
+      this.ws = new WebSocket(url);
+    } catch (err) {
+      console.error('[WS] 无法创建 WebSocket:', err);
+      this.scheduleReconnect();
       return;
     }
 
-    const senderPeerId = `GH-${this.roomId}-${message.playerId}`;
+    this.ws.onopen = () => {
+      this.connected = true;
+      this.reconnectAttempt = 0;
+      console.log('[WS] 连接成功');
+      this.startPing();
+
+      if (this.lastLocalSnapshot) {
+        this.announce(this.lastLocalSnapshot);
+      }
+    };
+
+    this.ws.onmessage = (event) => {
+      const raw = event.data as string;
+      if (raw === 'pong') return;
+
+      try {
+        const msg = JSON.parse(raw);
+        if (msg._server) {
+          this.handleServerMessage(msg);
+        } else {
+          this.handleGameMessage(msg as RoomMessage);
+        }
+      } catch {
+        console.warn('[WS] 无法解析消息:', raw);
+      }
+    };
+
+    this.ws.onclose = (ev) => {
+      this.connected = false;
+      this.stopPing();
+      console.log('[WS] 连接关闭:', ev.code, ev.reason);
+      if (!this.disposed) {
+        this.scheduleReconnect();
+      }
+    };
+
+    this.ws.onerror = () => {
+      // onclose will fire after onerror, reconnection handled there
+    };
+  }
+
+  private scheduleReconnect(): void {
+    if (this.disposed || this.reconnectTimer) return;
+
+    this.reconnectAttempt += 1;
+    if (this.reconnectAttempt > this.maxReconnects) {
+      console.error('[WS] 已达最大重连次数，放弃重连。请刷新页面。');
+      return;
+    }
+
+    const delay = Math.min(1000 * Math.pow(1.6, this.reconnectAttempt - 1), 10000);
+    console.log(`[WS] ${(delay / 1000).toFixed(1)}s 后尝试第 ${this.reconnectAttempt} 次重连...`);
+
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connect();
+    }, delay);
+  }
+
+  private startPing(): void {
+    this.stopPing();
+    this.pingTimer = setInterval(() => {
+      if (this.ws?.readyState === WebSocket.OPEN) {
+        this.ws.send('ping');
+      }
+    }, 12_000);
+  }
+
+  private stopPing(): void {
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /*  Server-control messages                                            */
+  /* ------------------------------------------------------------------ */
+
+  private handleServerMessage(msg: any): void {
+    switch (msg.type) {
+      case 'room-info':
+        this.isHost = msg.hostId === this.localPlayerId;
+        console.log('[WS] 房间信息:', { host: msg.hostId, members: msg.members, isHost: this.isHost });
+        this.handlers.onHostChanged?.(msg.hostId);
+        break;
+
+      case 'player-joined':
+        console.log('[WS] 玩家加入:', msg.playerId);
+        break;
+
+      case 'player-left':
+        if (msg.playerId && msg.playerId !== this.localPlayerId) {
+          console.log('[WS] 玩家离开:', msg.playerId);
+          this.handlers.onLeave(msg.playerId);
+        }
+        break;
+
+      case 'host-changed':
+        this.isHost = msg.newHostId === this.localPlayerId;
+        console.log('[WS] 房主变更:', msg.newHostId, this.isHost ? '(你成为房主)' : '');
+        this.handlers.onHostChanged?.(msg.newHostId);
+        break;
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /*  Game messages (relayed by server)                                  */
+  /* ------------------------------------------------------------------ */
+
+  private handleGameMessage(message: RoomMessage): void {
+    if (message.playerId === this.localPlayerId) return;
 
     switch (message.type) {
       case 'hello':
       case 'state':
         if (message.snapshot) {
           this.handlers.onState(message.snapshot);
-          // 房主负责中转消息给其他所有人（星型拓扑）
-          if (this.isHost) {
-            this.broadcast(message, senderPeerId);
-          }
         }
         break;
+
       case 'damage':
         if (message.payload) {
-          const payload = message.payload as MultiplayerDamageEvent;
-          const isTargetSelf = payload.targetId === this.localPlayerId;
-          if (typeof (globalThis as { PVP_DEBUG?: boolean }).PVP_DEBUG !== 'undefined' && (globalThis as { PVP_DEBUG?: boolean }).PVP_DEBUG) {
-            console.log('[PvP-multi] damage recv', { from: message.playerId, target: payload.targetId, me: this.localPlayerId, isHost: this.isHost, isTargetSelf, connCount: this.connections.size });
-          }
-          this.handlers.onDamage(payload);
-          if (this.isHost && !isTargetSelf) {
-            if ((globalThis as { PVP_DEBUG?: boolean }).PVP_DEBUG) console.log('[PvP-multi] host forwarding to', this.connections.size, 'peers');
-            this.broadcast(message, senderPeerId);
-          }
+          this.handlers.onDamage(message.payload as MultiplayerDamageEvent);
         }
         break;
+
       case 'level-sync':
         this.handlers.onLevelSync({
           fromPlayerId: message.playerId,
           levelIndex: message.levelIndex,
           worldSeed: message.worldSeed,
-          levelStartTime: (message as { levelStartTime?: number }).levelStartTime
+          levelStartTime: (message as { levelStartTime?: number }).levelStartTime,
         });
-        if (this.isHost) this.broadcast(message, senderPeerId);
         break;
+
       case 'elimination':
         if (message.payload) {
           this.handlers.onElimination(message.payload);
-          if (this.isHost) this.broadcast(message, senderPeerId);
         }
         break;
+
       case 'reset':
         this.handlers.onReset(message.playerId);
-        if (this.isHost) this.broadcast(message, senderPeerId);
         break;
+
       case 'leave':
         this.handlers.onLeave(message.playerId);
-        if (this.isHost) this.broadcast(message, senderPeerId);
         break;
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /*  Public API (unchanged)                                             */
+  /* ------------------------------------------------------------------ */
+
+  public isEnabled(): boolean {
+    return true;
+  }
+
+  public announce(snapshot: MultiplayerStateSnapshot): void {
+    this.lastLocalSnapshot = snapshot;
+    this.send({
+      type: 'hello',
+      roomId: this.roomId,
+      playerId: this.localPlayerId,
+      sentAt: Date.now(),
+      snapshot,
+    });
+  }
+
+  public sendState(snapshot: MultiplayerStateSnapshot): void {
+    this.lastLocalSnapshot = snapshot;
+    this.send({
+      type: 'state',
+      roomId: this.roomId,
+      playerId: this.localPlayerId,
+      sentAt: Date.now(),
+      snapshot,
+    });
+  }
+
+  public sendDamage(payload: MultiplayerDamageEvent): void {
+    this.send({
+      type: 'damage',
+      roomId: this.roomId,
+      playerId: this.localPlayerId,
+      sentAt: Date.now(),
+      payload,
+    });
+  }
+
+  public sendLevelSync(levelIndex: number, worldSeed?: number, levelStartTime?: number): void {
+    this.send({
+      type: 'level-sync',
+      roomId: this.roomId,
+      playerId: this.localPlayerId,
+      sentAt: Date.now(),
+      levelIndex,
+      worldSeed,
+      levelStartTime,
+    });
+  }
+
+  public sendElimination(payload: MultiplayerEliminationEvent): void {
+    this.send({
+      type: 'elimination',
+      roomId: this.roomId,
+      playerId: this.localPlayerId,
+      sentAt: Date.now(),
+      payload,
+    });
+  }
+
+  public sendReset(): void {
+    this.send({
+      type: 'reset',
+      roomId: this.roomId,
+      playerId: this.localPlayerId,
+      sentAt: Date.now(),
+    });
+  }
+
+  public dispose(sendLeave = true): void {
+    this.disposed = true;
+
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.stopPing();
+
+    if (sendLeave) {
+      this.send({
+        type: 'leave',
+        roomId: this.roomId,
+        playerId: this.localPlayerId,
+        sentAt: Date.now(),
+      });
+    }
+
+    try { this.ws?.close(); } catch { /* ignore */ }
+    this.ws = null;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /*  Internal                                                           */
+  /* ------------------------------------------------------------------ */
+
+  private send(message: RoomMessage): void {
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(message));
     }
   }
 }

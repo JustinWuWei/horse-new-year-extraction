@@ -47,7 +47,6 @@ import {
   removeRemotePlayer as removeRemotePlayerUtil,
   clearRemotePlayers as clearRemotePlayersUtil,
   type IMultiplayerContext,
-  type ConnectToRoomOptions
 } from './Gamplay/multiplayer-logic';
 import {
   createVfxBurst,
@@ -1134,15 +1133,12 @@ export class HorseFestivalExtractionGame {
   }
 
   public exportInviteLink(hostOverride?: string): string {
-    // 如果当前还没有加入任何房间，才创建房间并以房主身份连接
     if (!this.roomSync) {
       if (!this.roomId) {
         this.roomId = createRoomCode();
       }
-      // 只有在没有 roomSync 的情况下才以房主身份连接
-      this.connectToRoom(this.roomId, 'HOST', { preferHost: true });
+      this.connectToRoom(this.roomId);
     }
-    // 注意：不修改 roomHostId，避免将客人变成房主
 
     const url = new URL(window.location.href);
     if (hostOverride) {
@@ -1152,8 +1148,6 @@ export class HorseFestivalExtractionGame {
     const levelIndex = this.currentLevelIndex >= 0 ? this.currentLevelIndex : 0;
     url.searchParams.set('join', '1');
     url.searchParams.set('room', this.roomId);
-    // 始终使用 'HOST' 作为 host 参数，因为 PeerJS 中房主的 peerId 始终以 HOST 结尾
-    url.searchParams.set('host', 'HOST');
     url.searchParams.set('level', String(levelIndex + 1));
     url.searchParams.set('ts', String(Date.now()));
     return url.toString();
@@ -1162,9 +1156,8 @@ export class HorseFestivalExtractionGame {
   public tryJoinFromUrl(): void {
     const params = new URLSearchParams(window.location.search);
     const roomId = params.get('room');
-    const hostId = params.get('host');
     if (roomId) {
-      this.connectToRoom(roomId, hostId ?? 'HOST', { preferHost: false });
+      this.connectToRoom(roomId);
     }
 
     if (params.get('join') !== '1') {
@@ -1199,9 +1192,6 @@ export class HorseFestivalExtractionGame {
     this.handledDamageEventIds.clear();
     this.handledEliminationEventIds.clear();
 
-    if (this.localPlayerId === 'HOST') {
-      this.localPlayerId = createSessionId('player');
-    }
     this.roomId = '';
     this.roomHostId = this.localPlayerId;
     this.localReady = false;
@@ -1218,8 +1208,8 @@ export class HorseFestivalExtractionGame {
     this.refreshIntroOverlayIfVisible();
   }
 
-  private connectToRoom(roomId: string, hostId: string, options?: ConnectToRoomOptions): void {
-    connectToRoomUtil(() => this.getMultiplayerContext(), roomId, hostId, options);
+  private connectToRoom(roomId: string): void {
+    connectToRoomUtil(() => this.getMultiplayerContext(), roomId);
   }
 
   private createLocalRoomSnapshot(): MultiplayerStateSnapshot {
